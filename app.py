@@ -18,17 +18,28 @@ PROJECT_DIR = Path(__file__).resolve().parent
 # ==================================================
 # EXISTING DEPENDENCY SCANNER - UNCHANGED
 # ==================================================
-
+def empty_scan(message):
+    return (
+        message,
+        [],
+        {},
+        "",
+        None,
+        gr.update(choices=[], value=None),
+        {},
+        [],
+        "No decisions recorded yet.",
+        None
+    )
 def scan_dependencies(file):
     if file is None:
-        return "Please upload a file first.", [], {}, "", None
+        return empty_scan("Please upload a file first.")
 
     if Path(file).suffix.lower() != ".txt":
-        return "Please upload a .txt file.", [], {}, "", None
+        return empty_scan("Please upload a .txt file.")
 
     if Path(file).stat().st_size > 1024 * 1024:
-        return "File must be smaller than 1 MB.", [], {}, "", None
-
+        return empty_scan("File must be smaller than 1 MB.")
     try:
         # Create a separate folder for this scan
         with tempfile.TemporaryDirectory() as work_dir:
@@ -55,87 +66,150 @@ def scan_dependencies(file):
                 timeout=180
             )
 
+            
             if result.returncode != 0:
-                return (
-                    f"Scanner error:\n{result.stderr[-2000:]}",
-                    [], {}, "", None
-                )
+                    return empty_scan(
+        f"Scanner error:\n{result.stderr[-2000:]}"
+    )
+
+
 
             if not output_path.exists():
-                return (
-                    "Scanner did not generate a report.",
-                    [], {}, "", None
-                )
+                    return empty_scan("Scanner did not generate a report.")
+
 
             with open(output_path, encoding="utf-8") as f:
-                scan_results = json.load(f)
+                    scan_results = json.load(f)
 
             if not isinstance(scan_results, list):
-                raise ValueError("Unexpected scanner report format.")
+                    raise ValueError("Unexpected scanner report format.")
 
-            # Build the dashboard results table
+                # Build the dashboard results table
             table = []
             summaries = []
+            proposed = {}
 
             for package in scan_results:
-                upgrade = package.get("upgrade_recommendation") or {}
-                agent = package.get("agent_analysis") or {}
+                    upgrade = package.get("upgrade_recommendation") or {}
+                    agent = package.get("agent_analysis") or {}
 
-                if not isinstance(upgrade, dict):
-                    upgrade = {}
-                if not isinstance(agent, dict):
-                    agent = {}
+                    if not isinstance(upgrade, dict):
+                        upgrade = {}
+                    if not isinstance(agent, dict):
+                        agent = {}
+
+            candidate = upgrade.get("recommended_candidate")
+            package_name = str(package.get("package", ""))
+            installed_version = str(package.get("version", ""))
+
+            if candidate and package_name:
+                candidate = str(candidate)
+                label = f"{package_name} {installed_version} → {candidate}"
+
+                proposed[label] = {
+                    "package": package_name,
+                    "installed_version": installed_version,
+                    "candidate": candidate,
+                    "upgrade_status": str(upgrade.get("status", "Unknown"))
+                }
+
 
                 table.append([
-                    str(package.get("package", "")),
-                    str(package.get("version", "")),
-                    package.get("unique_vulnerability_count", 0),
-                    package.get("risk_score"),
-                    str(upgrade.get("recommended_candidate") or "Not verified"),
-                    str(upgrade.get("status") or "Unknown")
-                ])
+                        str(package.get("package", "")),
+                        str(package.get("version", "")),
+                        package.get("unique_vulnerability_count", 0),
+                        package.get("risk_score"),
+                        str(upgrade.get("recommended_candidate") or "Not verified"),
+                        str(upgrade.get("status") or "Unknown")
+                    ])
 
                 actions = agent.get("recommended_actions") or []
                 if not isinstance(actions, list):
-                    actions = [str(actions)]
+                        actions = [str(actions)]
 
                 summaries.append(
-                    f"### {package.get('package', 'Unknown package')}\n"
-                    f"{agent.get('summary', 'No analysis available.')}\n\n"
-                    + "\n".join(f"- {action}" for action in actions)
+                        f"### {package.get('package', 'Unknown package')}\n"
+                        f"{agent.get('summary', 'No analysis available.')}\n\n"
+                        + "\n".join(f"- {action}" for action in actions)
+                    )
+
+                # Preserve a downloadable copy of the report
+                fd, report_path = tempfile.mkstemp(suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(scan_results, f, indent=4)
+
+                status = (
+                    f"Scan completed. Analyzed {len(scan_results)} "
+                    "package(s). Review the findings below."
                 )
 
-            # Preserve a downloadable copy of the report
-            fd, report_path = tempfile.mkstemp(suffix=".json")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(scan_results, f, indent=4)
+                if "API request failed" in result.stdout:
+                    status += (
+                        "\nWarning: Some API requests failed. "
+                        "The results may be incomplete."
+                    )
 
-            status = (
-                f"Scan completed. Analyzed {len(scan_results)} "
-                "package(s). Review the findings below."
-            )
-
-            if "API request failed" in result.stdout:
-                status += (
-                    "\nWarning: Some API requests failed. "
-                    "The results may be incomplete."
-                )
-
+                    
             return (
                 status,
                 table,
                 scan_results,
                 "\n\n".join(summaries),
-                report_path
+                report_path,
+                gr.update(choices=list(proposed.keys()), value=None),
+                proposed,
+                [],
+                "No decisions recorded yet.",
+                None
             )
-
+    
     except subprocess.TimeoutExpired:
-        return "Scan timed out after 180 seconds.", [], {}, "", None
+        return empty_scan("Scan timed out after 180 seconds.")
 
     except Exception as error:
-        return f"Error: {error}", [], {}, "", None
+        return empty_scan(f"Error: {error}")
+        
 
+def record_decision(selection, decision, notes, proposed, reviews):
+    reviews = list(reviews or [])
 
+    if not selection or selection not in (proposed or {}):
+        return reviews, "Select an upgrade candidate first.", None
+
+    if decision not in ["Approve for testing", "Reject"]:
+        return reviews, "Choose Approve for testing or Reject.", None
+
+    item = proposed[selection]
+
+    record = {
+        **item,
+        "decision": decision,
+        "reviewer_note": (notes or "").strip(),
+        "note": "Human review only. No dependencies are installed."
+    }
+
+    reviews = [
+        r for r in reviews
+        if not (
+            r["package"] == item["package"]
+            and r["candidate"] == item["candidate"]
+        )
+    ]
+
+    reviews.append(record)
+
+    summary = "### Recorded review decisions\n"
+    for r in reviews:
+        summary += (
+            f"\n- **{r['package']} → {r['candidate']}**: "
+            f"{r['decision']}"
+        )
+
+    fd, path = tempfile.mkstemp(prefix="sbom_review_", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump({"reviews": reviews}, output, indent=2)
+
+    return reviews, summary, path
 # ==================================================
 # NEW: LOCAL LLM SECURITY ASSISTANT
 # ==================================================
@@ -260,6 +334,42 @@ with gr.Blocks(
         interactive=False
     )
 
+        # HUMAN REVIEW - UPGRADE RECOMMENDATIONS
+    gr.Markdown("## Human Review — Upgrade Recommendations")
+    gr.Markdown(
+        "Review suggested upgrades before any installation. "
+        "Approval is for testing only, not production deployment."
+    )
+
+    review_candidate = gr.Dropdown(
+        label="Choose an upgrade candidate",
+        choices=[],
+        value=None
+    )
+
+    review_decision = gr.Radio(
+        label="Review decision",
+        choices=["Approve for testing", "Reject"],
+        value=None
+    )
+
+    review_notes = gr.Textbox(
+        label="Optional review note",
+        lines=2
+    )
+
+    review_button = gr.Button("Record Review Decision")
+
+    review_summary = gr.Markdown("No decisions recorded yet.")
+
+    review_download = gr.File(
+        label="Download review decisions JSON",
+        interactive=False
+    )
+
+    proposed_state = gr.State({})
+    reviews_state = gr.State([])
+    
     # Existing scan button connection
     scan_button.click(
         fn=scan_dependencies,
@@ -269,11 +379,30 @@ with gr.Blocks(
             results_table,
             json_output,
             agent_output,
-            report_file
+            report_file,
+            review_candidate,
+            proposed_state,
+            reviews_state,
+            review_summary,
+            review_download
         ]
     )
 
-
+    review_button.click(
+        fn=record_decision,
+        inputs=[
+            review_candidate,
+            review_decision,
+            review_notes,
+            proposed_state,
+            reviews_state
+        ],
+        outputs=[
+            reviews_state,
+            review_summary,
+            review_download
+        ]
+    )
 if __name__ == "__main__":
     demo.queue(default_concurrency_limit=1)
     demo.launch(show_error=True)
